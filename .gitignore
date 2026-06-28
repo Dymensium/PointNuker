@@ -1,0 +1,6 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# PointNuker runtime profile (user-specific)
+pointnuker_profile.json
