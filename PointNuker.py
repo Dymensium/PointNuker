@@ -10,9 +10,24 @@ import os
 import sys
 import json
 import time
+import queue
 import threading
 import contextlib
 import copy as _pycopy
+
+# Heavy compute (Open3D OpenMP, NumPy BLAS) should use every logical core.
+# These env vars are read by the native thread pools when they are first
+# created, so they MUST be set before numpy/open3d are imported below.
+NUM_THREADS = os.cpu_count() or 1
+for _var in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+):
+    os.environ[_var] = str(NUM_THREADS)
+
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import tkinter.scrolledtext as scrolledtext
@@ -29,7 +44,7 @@ except Exception:
 
 # ---------- App metadata ----------
 APP_NAME = "PointNuker"
-APP_VERSION = "1.0"
+APP_VERSION = "1.1.0"
 CREATED_DATE = "25/09/25"
 
 ABOUT_LIBS = (
@@ -49,6 +64,20 @@ ABOUT_TEXT = (
 CHANGELOG_TEXT = """\
 PointNuker — Changelog
 ----------------------
+v1.1.0 (28/06/26)
+- Fixed: DBSCAN no longer hangs or runs out of memory on GB-scale PLY files.
+  Cluster detection runs on a voxel-downsampled copy (capped at ~1M points)
+  and is mapped back to every original point, preserving the GS-safe 1:1
+  index mapping.
+- Fixed: GUI no longer freezes during heavy processing; worker threads now
+  marshal all UI updates to the main thread via a thread-safe queue.
+- Changed: DBSCAN eps is now scale-aware (auto-estimated from nearest-neighbor
+  spacing on load) instead of a fixed 1.50 m default.
+- Changed: large-cloud handling auto-downsamples without a blocking prompt
+  (confirmation only beyond 50M points); memory estimate corrected.
+- Changed: heavy compute (Open3D OpenMP, NumPy BLAS) now uses all logical
+  CPU cores.
+
 v1.0 (25/09/25)
 - Initial public release.
 - GS-safe saving that preserves all original PLY vertex properties
@@ -73,6 +102,17 @@ except Exception as e:
         "  python -m pip install open3d plyfile ttkbootstrap\n"
         f"Detail: {e}"
     )
+
+# Tell Open3D's runtime to use every logical core too (API name varies by
+# version, so probe defensively).
+for _setter in ("set_num_threads", "SetNumThreads"):
+    _fn = getattr(o3d.utility, _setter, None)
+    if callable(_fn):
+        try:
+            _fn(NUM_THREADS)
+        except Exception:
+            pass
+        break
 
 # ---------- plyfile (for GS-safe) ----------
 try:
@@ -106,13 +146,27 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PROFILE_PATH = os.path.join(APP_DIR, "pointnuker_profile.json")
 
 DEFAULT_PROFILE = {
-    "dbscan_eps": 1.50,
-    "dbscan_min_points": 50,
+    # 0.0 means "auto": estimate eps from the cloud's nearest-neighbor spacing
+    # on load. A fixed metric eps (the old 1.50) is meaningless across scenes
+    # and, when too large, makes DBSCAN explode in memory.
+    "dbscan_eps": 0.0,
+    "dbscan_min_points": 30,
     "auto_apply_cluster": False,
     "orientation_preset": "none",   # "none" | "flip_x_180" | "swap_yz"
     "auto_apply_orientation": False,
     "gs_mode": True,                # GS mode ON by default
 }
+
+# Cluster detection runs on a voxel-downsampled copy when the cloud exceeds this
+# many points. Detection only needs the coarse spatial shape of the largest
+# cluster; labels are mapped back to every original point via voxel membership,
+# so the GS-safe 1:1 index mapping is preserved.
+DBSCAN_DETECT_TARGET = 1_000_000
+
+# Above this, even the downsample prep (sorting voxel keys for every point) is
+# heavy enough to be worth a confirmation. Below it, detection auto-downsamples
+# and runs without prompting.
+DBSCAN_HARD_WARN_POINTS = 50_000_000
 
 def load_profile():
     try:
@@ -180,12 +234,21 @@ class PointNukerApp(tk.Tk):
         # Profile
         self.profile = load_profile()
 
+        # Cross-thread UI marshaling. Tkinter is NOT thread-safe; worker threads
+        # push callables here and the main thread drains them on a timer.
+        self._ui_queue = queue.Queue()
+
         # Build UI
         self._build_menu()
         self._build_main()
 
         # Status bar (footer)
         self._build_statusbar()
+
+        # Start the UI queue pump (must run after widgets exist)
+        self.after(50, self._drain_ui_queue)
+
+        self.log(f"[INFO] Heavy compute thread count: {NUM_THREADS} (logical cores).")
 
         # Initial file (optional)
         if initial_path and os.path.isfile(initial_path):
@@ -419,18 +482,40 @@ class PointNukerApp(tk.Tk):
         right.pack(side="right")
 
     # ---------- UI helpers ----------
+    def _on_main_thread(self):
+        return threading.current_thread() is threading.main_thread()
+
+    def _post(self, fn):
+        """Run a UI callable on the main thread (immediately if already there,
+        otherwise via the thread-safe queue drained by _drain_ui_queue)."""
+        if self._on_main_thread():
+            fn()
+        else:
+            self._ui_queue.put(fn)
+
+    def _drain_ui_queue(self):
+        try:
+            while True:
+                fn = self._ui_queue.get_nowait()
+                try:
+                    fn()
+                except Exception:
+                    pass
+        except queue.Empty:
+            pass
+        self.after(50, self._drain_ui_queue)
+
     def log(self, msg):
-        self.txt_log.insert("end", f"{msg}\n")
-        self.txt_log.see("end")
-        self.update_idletasks()
+        def do():
+            self.txt_log.insert("end", f"{msg}\n")
+            self.txt_log.see("end")
+        self._post(do)
 
     def set_status(self, text):
-        self.lbl_status.config(text=text)
-        self.update_idletasks()
+        self._post(lambda: self.lbl_status.config(text=text))
 
     def set_progress(self, value):
-        self.progress["value"] = value
-        self.update_idletasks()
+        self._post(lambda: self.progress.configure(value=value))
 
     def on_exit(self):
         self.destroy()
@@ -488,13 +573,22 @@ class PointNukerApp(tk.Tk):
 
             self._apply_saved_orientation_if_any()
 
+            # (C) If eps is unset/auto, estimate it from this cloud's spacing.
+            self._auto_fill_eps_if_needed()
+
             if self.profile.get("auto_apply_cluster", False):
-                eps = float(self.profile.get("dbscan_eps", 0.03))
-                minpts = int(self.profile.get("dbscan_min_points", 30))
-                self.log(f"[CLUSTER] Auto DBSCAN eps={eps}, min_points={minpts}")
-                changed = self._keep_largest_cluster_in_current(eps, minpts)
-                if changed:
-                    self._report_cloud("After auto-cluster", self.pcd_current)
+                try:
+                    eps = float(self.var_db_eps.get())
+                    minpts = int(self.var_db_minpts.get())
+                except ValueError:
+                    eps, minpts = 0.0, 30
+                if eps <= 0:
+                    self.log("[CLUSTER] Auto DBSCAN skipped: could not determine a valid eps.")
+                else:
+                    self.log(f"[CLUSTER] Auto DBSCAN eps={eps}, min_points={minpts}")
+                    changed = self._keep_largest_cluster_in_current(eps, minpts)
+                    if changed:
+                        self._report_cloud("After auto-cluster", self.pcd_current)
 
             self.set_status("File loaded.")
         except Exception as e:
@@ -706,6 +800,168 @@ class PointNukerApp(tk.Tk):
         save_profile(self.profile)
 
     # ---------- Cluster (DBSCAN) ----------
+    def _estimate_eps_minpts(self, pcd=None, sample_size=20000, k=8):
+        """Estimate scale-aware DBSCAN/radius params from nearest-neighbor
+        spacing. Builds one KD-tree and queries a random sample of points
+        (bounded work), so it is safe even on GB-scale clouds. Returns a dict
+        or None."""
+        if pcd is None:
+            pcd = self.pcd_current
+        if pcd is None or pcd_is_empty(pcd):
+            return None
+        P = np.asarray(pcd.points)
+        n = len(P)
+        if n < 2:
+            return None
+        idxs = np.random.choice(n, size=min(sample_size, n), replace=False)
+        kdtree = o3d.geometry.KDTreeFlann(pcd)
+        nn_dists = []
+        for i in idxs:
+            k_found, _, d2 = kdtree.search_knn_vector_3d(pcd.points[int(i)], max(k, 2))
+            if k_found >= 2:
+                nn_dists.append(np.sqrt(d2[1]))
+        if not nn_dists:
+            return None
+        d_med = float(np.median(nn_dists))
+        return {
+            "d_med": d_med,
+            "eps": max(d_med * 2.0, 1e-6),
+            "radius": max(d_med * 2.5, 1e-6),
+            "min_points": max(8, int(k)),
+        }
+
+    def _auto_fill_eps_if_needed(self):
+        """(C) When eps is unset/auto (<= 0), populate eps/min_points from the
+        cloud's spacing so the user never starts from a meaningless value."""
+        try:
+            cur = float(self.var_db_eps.get())
+        except ValueError:
+            cur = 0.0
+        if cur > 0:
+            return
+        est = self._estimate_eps_minpts()
+        if not est:
+            self.log("[AUTO] Could not auto-estimate eps; leave it at 0 (set manually).")
+            return
+        self.var_db_eps.set(f"{est['eps']:.6f}")
+        self.var_db_minpts.set(str(est["min_points"]))
+        self.log(
+            f"[AUTO] eps auto-set from spacing: d_med≈{est['d_med']:.6f} "
+            f"→ eps≈{est['eps']:.6f}, min_points={est['min_points']}"
+        )
+
+    def _confirm_dbscan_if_large(self, n_points, eps, min_points, context):
+        # (A) handles memory: clouds above the target auto-downsample for
+        # detection, so we proceed without prompting until the cloud is so large
+        # that even the downsample prep is heavy.
+        if n_points <= DBSCAN_DETECT_TARGET:
+            return True
+        prep_gb = (n_points * 16) / (1024 ** 3)
+        self.log(
+            f"[DBSCAN] {context}: {n_points:,} pts > target {DBSCAN_DETECT_TARGET:,}; "
+            f"auto-downsampling for detection (transient prep ~{prep_gb:.1f} GB)."
+        )
+        if n_points <= DBSCAN_HARD_WARN_POINTS:
+            return True
+        msg = (
+            f"{context} will run on {n_points:,} points.\n\n"
+            f"Detection auto-downsamples to ~{DBSCAN_DETECT_TARGET:,} points and "
+            f"maps the result back to every original point (GS-safe mapping kept).\n\n"
+            f"At this size the preparation alone needs roughly {prep_gb:.1f} GB of "
+            f"temporary memory. Crop or run radius/statistical filters first for the "
+            f"best result.\n\nContinue anyway?"
+        )
+        return messagebox.askyesno("Very large DBSCAN", msg)
+
+    @staticmethod
+    def _best_label_mask(labels):
+        """Boolean mask selecting the largest non-noise cluster, or None."""
+        if labels.size == 0:
+            return None
+        valid = labels >= 0
+        if not np.any(valid):
+            return None
+        unique, counts = np.unique(labels[valid], return_counts=True)
+        best_label = unique[int(np.argmax(counts))]
+        return labels == best_label
+
+    def _largest_cluster_mask(self, pts, eps, min_points):
+        """Return (mask, info) where mask selects the points of the largest
+        cluster over `pts`. For large clouds, DBSCAN runs on a voxel-downsampled
+        copy and the result is mapped back to every original point via voxel
+        membership, so memory stays bounded and the 1:1 index mapping survives.
+        """
+        n = len(pts)
+        if n == 0:
+            return None, "[DBSCAN] Cloud is empty."
+
+        # Small enough: exact DBSCAN directly.
+        if n <= DBSCAN_DETECT_TARGET:
+            tmp = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(pts))
+            labels = np.asarray(
+                tmp.cluster_dbscan(eps=eps, min_points=min_points, print_progress=False)
+            )
+            mask = self._best_label_mask(labels)
+            info = f"[DBSCAN] Exact detection on {n:,} pts (eps={eps}, min_points={min_points})."
+            return mask, info
+
+        # Large: voxel-downsample, grow voxel until the coarse cloud is bounded.
+        origin = pts.min(axis=0)
+        bbox = pts.max(axis=0) - origin
+        diag = float(np.linalg.norm(bbox))
+        if diag <= 0:
+            return None, "[DBSCAN] Degenerate cloud (zero extent)."
+
+        voxel = max(diag / 1024.0, 1e-9)
+        uniq = inverse = dims = None
+        vmin = None
+        for _ in range(40):
+            vidx = np.floor((pts - origin) / voxel).astype(np.int64)
+            vmin = vidx.min(axis=0)
+            vidx -= vmin
+            dims = vidx.max(axis=0) + 1
+            prod = int(dims[0]) * int(dims[1]) * int(dims[2])
+            if prod <= 0 or prod > 9_000_000_000_000_000:  # int64 key overflow risk
+                voxel *= 1.6
+                continue
+            key = (vidx[:, 0] * dims[1] + vidx[:, 1]) * dims[2] + vidx[:, 2]
+            uniq, inverse = np.unique(key, return_inverse=True)
+            if uniq.size <= DBSCAN_DETECT_TARGET:
+                break
+            voxel *= 1.6
+
+        if uniq is None or dims is None or vmin is None:
+            return None, "[DBSCAN] Could not downsample cloud for detection."
+
+        inverse = np.asarray(inverse).reshape(-1)
+        m = uniq.size
+
+        # Recover voxel-center coordinates of the downsampled cloud.
+        kz = uniq % dims[2]
+        ky = (uniq // dims[2]) % dims[1]
+        kx = uniq // (dims[2] * dims[1])
+        down_idx = np.stack([kx, ky, kz], axis=1).astype(np.float64)
+        down_pts = origin + (down_idx + (vmin + 0.5)) * voxel
+
+        # Connectivity must survive downsampling: ensure eps spans adjacent voxels.
+        det_eps = max(float(eps), float(voxel) * 1.8)
+        det_minpts = max(2, min(int(min_points), 4))
+
+        dpcd = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(down_pts))
+        labels = np.asarray(
+            dpcd.cluster_dbscan(eps=det_eps, min_points=det_minpts, print_progress=False)
+        )
+        mask_down = self._best_label_mask(labels)
+        info = (
+            f"[DBSCAN] Downsampled detection: {n:,} -> {m:,} pts "
+            f"(voxel={voxel:.4g}, eps'={det_eps:.4g}, min_pts'={det_minpts})."
+        )
+        if mask_down is None:
+            return None, info
+        # Map the per-voxel result back to every original point.
+        mask = mask_down[inverse]
+        return mask, info
+
     def _keep_largest_cluster_in_current(self, eps, min_points):
         if self.pcd_current is None:
             return False
@@ -715,23 +971,17 @@ class PointNukerApp(tk.Tk):
             return False
 
         self.log(f"[DBSCAN] eps={eps}  min_points={min_points}")
-        labels = np.array(self.pcd_current.cluster_dbscan(eps=eps, min_points=min_points, print_progress=False))
-        if labels.size == 0 or labels.max() < 0:
+        pts = np.asarray(self.pcd_current.points)
+        mask, info = self._largest_cluster_mask(pts, eps, min_points)
+        self.log(info)
+        if mask is None or not np.any(mask):
             self.log("[DBSCAN] No clusters detected (all noise).")
             return False
 
-        valid = labels >= 0
-        if not np.any(valid):
-            self.log("[DBSCAN] All points labeled as noise.")
-            return False
-
-        unique, counts = np.unique(labels[valid], return_counts=True)
-        best_label = unique[np.argmax(counts)]
-        best_count = counts.max()
-        self.log(f"[DBSCAN] Largest cluster label {best_label} with {best_count} points.")
-
-        idx_local = np.where(labels == best_label)[0].astype(np.int64)
-        self.pcd_current = self.pcd_current.select_by_index(idx_local.tolist())
+        idx_local = np.where(mask)[0].astype(np.int64)
+        self.log(f"[DBSCAN] Largest cluster kept: {idx_local.size:,} / {n:,} points.")
+        # Rebuild from the masked points (avoids a multi-million-element index list).
+        self.pcd_current = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(pts[mask]))
         self.idx_current = self.idx_current[idx_local]
         return True
 
@@ -746,20 +996,51 @@ class PointNukerApp(tk.Tk):
             messagebox.showerror("Invalid parameters", "eps must be float and min_points must be integer.")
             return
 
+        if eps <= 0:
+            self._auto_fill_eps_if_needed()
+            try:
+                eps = float(self.var_db_eps.get())
+                minpts = int(self.var_db_minpts.get())
+            except ValueError:
+                eps = 0.0
+        if eps <= 0:
+            messagebox.showerror("Invalid parameters",
+                                 "eps must be > 0. Use 'Auto-suggest params (kNN)' to estimate it.")
+            return
+
+        n = pcd_n_points(self.pcd_current)
+        if not self._confirm_dbscan_if_large(n, eps, minpts, "Detect largest cluster NOW"):
+            self.log("[DBSCAN] Canceled before starting.")
+            return
+
+        t = threading.Thread(target=self._detect_largest_cluster_worker, args=(eps, minpts), daemon=True)
+        t.start()
+
+    def _detect_largest_cluster_worker(self, eps, minpts):
         t0 = time.time()
-        changed = self._keep_largest_cluster_in_current(eps, minpts)
-        if changed:
-            self._report_cloud("After largest cluster (NOW)", self.pcd_current)
-        else:
-            self.log("[DBSCAN] No changes.")
-        self.profile["dbscan_eps"] = eps
-        self.profile["dbscan_min_points"] = minpts
-        if self.var_auto_apply_cluster.get():
-            self.profile["auto_apply_cluster"] = True
-        save_profile(self.profile)
-        messagebox.showinfo("DBSCAN", f"Done in {time.time() - t0:.2f}s.\n"
-                                      f"Params saved: eps={eps}, min_points={minpts}.\n"
-                                      f"You can 'Save CURRENT (GS-safe)' to export this cluster.")
+        try:
+            self.set_status("DBSCAN running...")
+            changed = self._keep_largest_cluster_in_current(eps, minpts)
+            if changed:
+                self._report_cloud("After largest cluster (NOW)", self.pcd_current)
+            else:
+                self.log("[DBSCAN] No changes.")
+            self.profile["dbscan_eps"] = eps
+            self.profile["dbscan_min_points"] = minpts
+            if self.var_auto_apply_cluster.get():
+                self.profile["auto_apply_cluster"] = True
+            save_profile(self.profile)
+            self.set_status("DBSCAN done.")
+            dt = time.time() - t0
+            self._post(lambda: messagebox.showinfo(
+                "DBSCAN",
+                f"Done in {dt:.2f}s.\n"
+                f"Params saved: eps={eps}, min_points={minpts}.\n"
+                f"You can 'Save CURRENT (GS-safe)' to export this cluster."))
+        except Exception as e:
+            self.set_status("DBSCAN error")
+            self.log(f"[ERROR] DBSCAN failed: {e}")
+            self._post(lambda: messagebox.showerror("DBSCAN error", str(e)))
 
     def _toggle_auto_cluster(self):
         self.profile["auto_apply_cluster"] = bool(self.var_auto_apply_cluster.get())
@@ -775,25 +1056,15 @@ class PointNukerApp(tk.Tk):
         if self.pcd_current is None or pcd_is_empty(self.pcd_current):
             messagebox.showinfo("Info", "Load a cloud first.")
             return
-        pts = np.asarray(self.pcd_current.points)
-        n = len(pts)
-        idxs = np.random.choice(n, size=min(sample_size, n), replace=False)
-
-        kdtree = o3d.geometry.KDTreeFlann(self.pcd_current)
-        nn_dists = []
-        for i in idxs:
-            k_found, idx_knn, d2 = kdtree.search_knn_vector_3d(self.pcd_current.points[i], max(k, 2))
-            if k_found >= 2:
-                nn_dists.append(np.sqrt(d2[1]))
-
-        if not nn_dists:
+        est = self._estimate_eps_minpts(sample_size=sample_size, k=k)
+        if not est:
             messagebox.showwarning("Auto-suggest", "Could not estimate kNN. Try another cloud.")
             return
 
-        d_med = float(np.median(nn_dists))
-        radius_sug = max(d_med * 2.5, 1e-6)
-        eps_sug = max(d_med * 2.0, 1e-6)
-        minpts_sug = max(8, int(k))
+        d_med = est["d_med"]
+        radius_sug = est["radius"]
+        eps_sug = est["eps"]
+        minpts_sug = est["min_points"]
 
         self.var_rad_r.set(f"{radius_sug:.6f}")
         self.var_db_eps.set(f"{eps_sug:.6f}")
@@ -821,6 +1092,29 @@ class PointNukerApp(tk.Tk):
         if self.pcd_current is None:
             messagebox.showinfo("Info", "Load a .PLY first.")
             return
+        if self.var_keep_largest_on_clean.get():
+            try:
+                eps = float(self.var_db_eps.get())
+                minpts = int(self.var_db_minpts.get())
+            except ValueError:
+                messagebox.showerror("Invalid parameters", "eps must be float and min_points must be integer.")
+                return
+            if eps <= 0:
+                self._auto_fill_eps_if_needed()
+                try:
+                    eps = float(self.var_db_eps.get())
+                    minpts = int(self.var_db_minpts.get())
+                except ValueError:
+                    eps = 0.0
+            if eps <= 0:
+                messagebox.showerror("Invalid parameters",
+                                     "DBSCAN eps must be > 0 (or disable 'Keep only largest cluster'). "
+                                     "Use 'Auto-suggest params (kNN)' to estimate it.")
+                return
+            n = pcd_n_points(self.pcd_current)
+            if not self._confirm_dbscan_if_large(n, eps, minpts, "RUN CLEAN"):
+                self.log("[DBSCAN] CLEAN canceled before starting.")
+                return
         self.btn_run.config(state="disabled")
         t = threading.Thread(target=self._clean_proc, daemon=True)
         t.start()
@@ -917,21 +1211,18 @@ class PointNukerApp(tk.Tk):
                 eps = float(self.var_db_eps.get())
                 minpts = int(self.var_db_minpts.get())
                 self.log(f"[STEP] DBSCAN largest: eps={eps}, min_points={minpts}")
-                labels = np.array(pcd.cluster_dbscan(eps=eps, min_points=minpts, print_progress=False))
-                if labels.size > 0 and labels.max() >= 0:
-                    unique, counts = np.unique(labels[labels >= 0], return_counts=True)
-                    lab = unique[np.argmax(counts)]
-                    keep_local = np.where(labels == lab)[0].astype(np.int64)
-                    pcd_tmp = pcd.select_by_index(keep_local.tolist())
-                    if pcd_is_empty(pcd_tmp):
-                        self.log("[WARN] Largest cluster empty (unexpected). Reverting.")
-                    else:
-                        pcd = pcd_tmp
-                        idx_work = idx_work[keep_local]
-                        self.log(f"[INFO] Largest cluster kept, {len(keep_local)} pts.")
-                        steps_done += 1
-                        self.set_progress(steps_done * 100 / steps_total)
-                        self._report_cloud("After DBSCAN", pcd)
+                pts = np.asarray(pcd.points)
+                mask, info = self._largest_cluster_mask(pts, eps, minpts)
+                self.log(info)
+                if mask is not None and np.any(mask):
+                    keep_local = np.where(mask)[0].astype(np.int64)
+                    # Rebuild from masked points (avoids a huge index list).
+                    pcd = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(pts[mask]))
+                    idx_work = idx_work[keep_local]
+                    self.log(f"[INFO] Largest cluster kept, {keep_local.size:,} pts.")
+                    steps_done += 1
+                    self.set_progress(steps_done * 100 / steps_total)
+                    self._report_cloud("After DBSCAN", pcd)
                 else:
                     self.log("[INFO] DBSCAN found no clusters (keeping cloud).")
                     steps_done += 1
@@ -968,19 +1259,19 @@ class PointNukerApp(tk.Tk):
             self.set_status("Done.")
             self.log(f"[OK] CLEAN done in {dt:.2f}s")
             self.log(f"[SUMMARY] Initial: {initial_points:,} | Final: {final_points:,} | Removed: {removed:,} ({pct:.2f}%)")
-            messagebox.showinfo(
+            self._post(lambda: messagebox.showinfo(
                 "CLEAN finished",
                 f"Initial points: {initial_points:,}\n"
                 f"Final points:   {final_points:,}\n"
                 f"Removed:        {removed:,} ({pct:.2f}%)\n\n"
                 f"To send to 3DGS, use 'Save CLEANED (GS-safe)'."
-            )
+            ))
         except Exception as e:
             self.set_status("Error")
-            messagebox.showerror("CLEAN error", str(e))
+            self._post(lambda: messagebox.showerror("CLEAN error", str(e)))
             self.log(f"[ERROR] {e}")
         finally:
-            self.btn_run.config(state="normal")
+            self._post(lambda: self.btn_run.config(state="normal"))
 
     # ---------- Previews ----------
     def preview_original(self):
